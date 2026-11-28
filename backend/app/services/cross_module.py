@@ -5,9 +5,37 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Callable
 
 from app.store import store
+
+_DT_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+)
+
+
+def parse_dt(value: Any) -> datetime | None:
+    """兼容日期与日期时间字符串，无法解析时返回 None。"""
+    text = str(value or "").strip().replace("/", "-")
+    if not text:
+        return None
+    for fmt in _DT_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def format_dt(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    return value.strftime("%Y-%m-%d %H:%M")
 
 
 def require_entity(module: str, entity_id: str | int, label: str = "") -> dict[str, Any] | None:
@@ -108,15 +136,17 @@ def check_crew_shift_overlap(
     embark_date: str,
     disembark_date: str,
     exclude_voyage_id: str | int | None = None,
+    window_start: Any = None,
+    window_end: Any = None,
 ) -> tuple[bool, str]:
-    """同一船员不能同时在两个重叠航次中排班。"""
-    from datetime import date as date_type
+    """同一船员不能同时在两个重叠航次中排班。
 
-    try:
-        new_start = date_type.fromisoformat(embark_date)
-        new_end = date_type.fromisoformat(disembark_date)
-    except (ValueError, TypeError):
-        # 日期格式无法解析时不拦截（让基础校验处理）
+    新数据带当班开始/结束时刻时按精确时间窗判定；只有日期的旧数据退回按
+    整天区间判定，兼容历史示例数据。
+    """
+    precise_start = parse_dt(window_start) or parse_dt(embark_date)
+    precise_end = parse_dt(window_end) or parse_dt(disembark_date)
+    if precise_start is None or precise_end is None:
         return True, ""
 
     for shift_row in store.rows("crew_shift"):
@@ -124,20 +154,26 @@ def check_crew_shift_overlap(
             continue
         if shift_row.get("status") == "已下船":
             continue
+        # 待核排班尚未生效，同一时段的冲突改由排班待核回执排队解决，
+        # 不能在登记阶段互相拦截。
+        if shift_row.get("status") == "待核":
+            continue
         if exclude_voyage_id is not None and str(shift_row.get("id")) == str(exclude_voyage_id):
             continue
 
-        exist_embark = str(shift_row.get("上船日期", ""))
-        exist_disembark = str(shift_row.get("下船日期", ""))
-        try:
-            exist_start = date_type.fromisoformat(exist_embark)
-            exist_end = date_type.fromisoformat(exist_disembark)
-        except (ValueError, TypeError):
+        exist_start = parse_dt(shift_row.get("当班开始")) or parse_dt(shift_row.get("上船日期"))
+        exist_end = parse_dt(shift_row.get("当班结束")) or parse_dt(shift_row.get("下船日期"))
+        if exist_start is None or exist_end is None:
             continue
 
-        # 日期重叠检测
-        if new_start <= exist_end and new_end >= exist_start:
-            return False, f"船员 {crew_name} 在 {embark_date} 至 {disembark_date} 与已有排班（{exist_embark} 至 {exist_disembark}）重叠"
+        # 时间窗重叠检测（含精确时刻与旧日期数据）
+        if precise_start <= exist_end and precise_end >= exist_start:
+            return False, (
+                f"船员 {crew_name} 在 {precise_start.strftime('%Y-%m-%d %H:%M')} 至 "
+                f"{precise_end.strftime('%Y-%m-%d %H:%M')} 与已有排班（"
+                f"{exist_start.strftime('%Y-%m-%d %H:%M')} 至 "
+                f"{exist_end.strftime('%Y-%m-%d %H:%M')}）重叠"
+            )
     return True, ""
 
 
@@ -232,24 +268,164 @@ def charter_active_for_vessel(vessel_name: str) -> tuple[bool, str]:
     return True, ""
 
 
-def crew_cert_valid_for_shift(crew_name: str) -> tuple[bool, str]:
-    """船员证书过期或即将到期时不能排入新航次。"""
-    from datetime import date as date_type
+def crew_cert_valid_for_shift(
+    crew_name: str,
+    post: str | None = None,
+    window_start: Any = None,
+    window_end: Any = None,
+) -> tuple[bool, str]:
+    """船员证书是否覆盖本次值班。
 
-    today = date_type.today()
-    for cert_row in store.rows("crew_cert"):
-        if str(cert_row.get("船员姓名", "")) == crew_name:
-            expiry_str = str(cert_row.get("有效期至", ""))
-            try:
-                expiry = date_type.fromisoformat(expiry_str)
-            except (ValueError, TypeError):
+    新链路（排班待核回执）会传入岗位与当班时段，按证书的适用岗位和
+    生效/失效时间精确核验，并给出本岗实际可用时段；
+    旧链路只传船员姓名时保留按日期到期拦截的兼容行为。
+    """
+    if not crew_name:
+        return True, ""
+
+    start_dt = parse_dt(window_start)
+    end_dt = parse_dt(window_end)
+    post_text = str(post or "").strip()
+    precise = bool(post_text or start_dt or end_dt)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+
+    cert_rows = [row for row in store.rows("crew_cert") if str(row.get("船员姓名", "")) == crew_name]
+    if not cert_rows:
+        # 没有任何证书记录的船员沿用旧链路的放行语义，拦截只针对存在证书但
+        # 已到期/不覆盖的情形；补证场景的证书都会先登记再核验。
+        return True, ""
+
+    blockers: list[str] = []
+
+    for cert_row in cert_rows:
+        if cert_row.get("status") == "已到期":
+            blockers.append(f"船员 {crew_name} 的证书 {cert_row.get('证书编号', '')} 已标记到期")
+            continue
+        # 草稿/待核验的补证复审尚未确认，不能放行任何一班
+        if cert_row.get("status") != "已核验":
+            blockers.append(
+                f"船员 {crew_name} 的补证 {cert_row.get('证书编号', '')} 仍在「"
+                f"{cert_row.get('status', '草稿')}」复审中，复审通过前不得排班"
+            )
+            continue
+
+        cert_post = str(cert_row.get("适用岗位", "")).strip()
+        if precise and post_text and cert_post and cert_post != post_text:
+            continue
+
+        cert_start = parse_dt(cert_row.get("生效时间"))
+        cert_end = parse_dt(cert_row.get("失效时间"))
+        # 未维护精确时段的旧证书回退到「有效期至」日期
+        if cert_end is None:
+            cert_end = parse_dt(cert_row.get("有效期至"))
+
+        if precise:
+            if cert_end is not None and (end_dt or today) > cert_end:
+                blockers.append(
+                    f"船员 {crew_name} 的证书 {cert_row.get('证书编号', '')} "
+                    f"{cert_post or '本岗'}仅有效至 {format_dt(cert_end)}，覆盖不了本次值班"
+                )
                 continue
-            if expiry <= today:
-                return False, f"船员 {crew_name} 的证书已到期（{expiry_str}），不能排入新航次"
-            # 证书状态为已到期也拦截
-            if cert_row.get("status") == "已到期":
-                return False, f"船员 {crew_name} 的证书已标记到期，不能排入新航次"
+            if cert_start is not None and start_dt is not None and start_dt < cert_start:
+                blockers.append(
+                    f"船员 {crew_name} 的证书 {cert_row.get('证书编号', '')} "
+                    f"{cert_post or '本岗'} {format_dt(cert_start)} 才生效，覆盖不了本次值班"
+                )
+                continue
+            return True, ""
+
+        # 兼容旧调用：没有岗位/时段信息时只按到期日期拦截
+        if cert_end is not None and cert_end <= today:
+            blockers.append(
+                f"船员 {crew_name} 的证书已到期（{cert_row.get('有效期至', '')}），不能排入新航次"
+            )
+            continue
+        return True, ""
+
+    if blockers:
+        return False, "；".join(blockers)
+    if precise:
+        return False, (
+            f"船员 {crew_name} 没有适用于岗位「{post_text}」"
+            f"{(' ' + format_dt(start_dt) + ' 至 ' + format_dt(end_dt)) if start_dt and end_dt else ''} 的有效证书，"
+            "须等待本岗资格证明（补证复审）"
+        )
     return True, ""
+
+
+def find_open_receipt(crew_name: str, start: datetime, end: datetime) -> dict[str, Any] | None:
+    """查找同一船员同一时段仍然有效的接班回执（待核/可继续/需改派）。
+
+    已结案回执不再占用该时段，允许重新申请。
+    """
+    for receipt in store.rows("shift_review"):
+        if receipt.get("status") == "已结案":
+            continue
+        if str(receipt.get("船员姓名", "")) != crew_name:
+            continue
+        exist_start = parse_dt(receipt.get("当班开始"))
+        exist_end = parse_dt(receipt.get("当班结束"))
+        if exist_start is None or exist_end is None:
+            continue
+        if start <= exist_end and end >= exist_start:
+            return receipt
+    return None
+
+
+def cert_coverage_for(
+    crew_name: str,
+    post: str,
+    start: datetime,
+    end: datetime,
+) -> tuple[bool, str, str]:
+    """计算补证对本次值班的覆盖结果。
+
+    返回 (是否覆盖, 说明, 本岗实际可用时段)；覆盖时可用时段取证书窗口与
+    申请窗口的交集，未覆盖时说明里写清原因（岗位不符/时段不够/尚无证书）。
+    """
+    today = datetime.now()
+    candidates = 0
+
+    for cert_row in store.rows("crew_cert"):
+        if str(cert_row.get("船员姓名", "")) != crew_name:
+            continue
+        if cert_row.get("status") != "已核验":
+            # 草稿/待核验/已到期的证书都不能作为覆盖依据
+            continue
+        cert_post = str(cert_row.get("适用岗位", "")).strip()
+        if cert_post and cert_post != post:
+            continue
+        candidates += 1
+
+        cert_start = parse_dt(cert_row.get("生效时间"))
+        cert_end = parse_dt(cert_row.get("失效时间"))
+        if cert_end is None:
+            cert_end = parse_dt(cert_row.get("有效期至"))
+        if cert_start is None:
+            cert_start = today
+
+        overlap_start = max(start, cert_start)
+        overlap_end = min(end, cert_end) if cert_end else end
+        if cert_end is not None and overlap_end < overlap_start:
+            continue
+        if end > (cert_end or end) or start < cert_start:
+            continue
+
+        window = f"{format_dt(overlap_start)} 至 {format_dt(overlap_end)}"
+        return True, (
+            f"补证 {cert_row.get('证书编号', '')} 覆盖{post}"
+            f"{format_dt(cert_start)} 至 {format_dt(cert_end)}，本岗实际可用时段：{window}"
+        ), window
+
+    if candidates:
+        return False, (
+            f"现有补证的生效/失效时间覆盖不了 {post} {format_dt(start)} 至 {format_dt(end)} 的值班，"
+            "须等待本岗资格证明"
+        ), ""
+    return False, (
+        f"船员 {crew_name} 暂无适用于岗位「{post}」的有效补证，"
+        "改用结束于更晚时间或岗位不同的申请仍须等自己的资格证明"
+    ), ""
 
 
 def seal_vessel_cascade(vessel_id: str | int) -> tuple[bool, str]:

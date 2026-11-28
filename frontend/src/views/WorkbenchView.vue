@@ -51,7 +51,7 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
-              v-for="action in meta.actions"
+              v-for="action in visibleActions(row)"
               :key="action"
               class="link"
               type="button"
@@ -60,6 +60,7 @@
             >
               {{ action }}
             </button>
+            <span v-if="!visibleActions(row).length" class="muted">暂无可执行动作</span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -129,6 +130,21 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+// 待核排班在证书复审通过前不允许直接确认/替班；待核回执也不能提前重试，
+// 可执行动作按当前状态收敛，避免调度员点到必然失败的按钮。
+function visibleActions(row: EntryRow): string[] {
+  const status = String(row.status)
+  if (meta.key === 'crew_shift' && status === '待核') {
+    return []
+  }
+  if (meta.key === 'shift_review') {
+    if (status === '待核') return ['关闭回执']
+    if (status === '已结案') return []
+    return ['重试排班', '改派他人']
+  }
+  return meta.actions
+}
 
 function resetFilters() {
   filters.value = {}
